@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>📊 مراقبة توكنات سولانا</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chartjs-chart-financial"></script>
+  <style>
+    .minichart { width: 120px; height: 60px; }
+    .container { max-width: 1100px; }
+  </style>
+</head>
+<body class="bg-gray-100 font-sans">
+  <div class="container mx-auto p-6">
+    <h1 class="text-3xl font-bold text-center mb-6">📊 لوحة مراقبة توكنات سولانا</h1>
+
+    <!-- شريط أدوات -->
+    <div class="flex flex-col md:flex-row gap-2 mb-4">
+      <input 
+        id="search" 
+        type="text" 
+        placeholder="🔍 ابحث عن رمز أو عقد..."
+        class="flex-1 p-2 rounded-xl border border-gray-300 focus:outline-none focus:ring-2 focus:ring-blue-500"
+      />
+      <select id="chartType" class="p-2 rounded-xl border border-gray-300">
+        <option value="spark">📈 Sparkline</option>
+        <option value="candle">🕯️ Candlestick</option>
+      </select>
+      <button id="exportCsv" class="p-2 bg-green-500 text-white rounded-xl hover:bg-green-600">
+        📥 تصدير CSV
+      </button>
+    </div>
+
+    <!-- تلميح الاتصال -->
+    <div id="hint" class="hidden mb-3 text-sm p-3 rounded-xl bg-yellow-100 text-yellow-900">
+      وضع العرض التجريبي مفعّل لأن الاتصال بالـ backend غير متاح. يمكنك استخدام الموقع الآن لعرض بيانات تجريبية.
+    </div>
+
+    <!-- جدول -->
+    <div class="overflow-x-auto bg-white shadow-lg rounded-2xl">
+      <table class="w-full text-sm text-right" id="tokens-table-wrapper">
+        <thead class="bg-gray-200 text-gray-700">
+          <tr>
+            <th class="p-3">الرمز</th>
+            <th class="p-3">العقد</th>
+            <th class="p-3">السعر</th>
+            <th class="p-3">الرسم البياني</th>
+            <th class="p-3">الربح/الخسارة %</th>
+            <th class="p-3">السيولة (USD)</th>
+            <th class="p-3">حجم 24س</th>
+            <th class="p-3">صفقات 24س</th>
+            <th class="p-3">المخاطر</th>
+            <th class="p-3">🔗 تداول</th>
+          </tr>
+        </thead>
+        <tbody id="tokens-table" class="divide-y divide-gray-200"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    // ===== الإعدادات =====
+    const API_URL = "http://localhost:8000/api/tokens";    // عدّل إذا لديك خادم
+    const WS_URL  = "ws://localhost:8000/ws/tokens";       // عدّل إذا لديك خادم
+
+    const table = document.getElementById("tokens-table");
+    const searchInput = document.getElementById("search");
+    const chartTypeSelect = document.getElementById("chartType");
+    const exportBtn = document.getElementById("exportCsv");
+    const hint = document.getElementById("hint");
+
+    const entryPrices = {};
+    const charts = {};
+    let chartMode = "spark"; // spark | candle
+    let demoMode = false;
+
+    chartTypeSelect.addEventListener("change", () => {
+      chartMode = chartTypeSelect.value;
+      loadTokens();
+    });
+
+    function createChart(canvasId, type) {
+      const ctx = document.getElementById(canvasId).getContext("2d");
+      if (type === "candle") {
+        return new Chart(ctx, {
+          type: "candlestick",
+          data: { datasets: [{ label: "سعر", data: [] }] },
+          options: { responsive: true, maintainAspectRatio: false, plugins:{legend:{display:false},tooltip:{enabled:false}}, scales:{x:{display:false}, y:{display:false}} }
+        });
+      } else {
+        return new Chart(ctx, {
+          type: "line",
+          data: { labels: [], datasets: [{ data: [], borderColor: "blue", borderWidth: 1.5, pointRadius: 0, tension: 0.3, fill: false }] },
+          options: { responsive: true, maintainAspectRatio: false, plugins:{legend:{display:false},tooltip:{enabled:false}}, scales:{x:{display:false}, y:{display:false}} }
+        });
+      }
+    }
+
+    function renderRow(token) {
+      if (!entryPrices[token.address]) entryPrices[token.address] = token.price;
+      const entryPrice = entryPrices[token.address];
+      const pnl = ((token.price - entryPrice) / Math.max(entryPrice, 1e-12)) * 100;
+
+      const tr = document.createElement("tr");
+      tr.dataset.symbol = (token.symbol || "").toLowerCase();
+      tr.dataset.address = (token.address || "").toLowerCase();
+      const chartId = `chart-${token.address.slice(0,6)}-${Math.random().toString(36).slice(2,6)}`;
+
+      tr.innerHTML = `
+        <td class="p-3 font-bold">${token.symbol}</td>
+        <td class="p-3 text-xs text-gray-600">${token.address.slice(0,6)}...${token.address.slice(-4)}</td>
+        <td class="p-3">$${Number(token.price || 0).toFixed(6)}</td>
+        <td class="p-3"><canvas id="${chartId}" class="minichart"></canvas></td>
+        <td class="p-3 ${pnl >= 0 ? 'text-green-600' : 'text-red-600'} font-semibold">${isFinite(pnl)?pnl.toFixed(2):"0.00"}%</td>
+        <td class="p-3">$${Number(token.liquidity_usd || 0).toLocaleString()}</td>
+        <td class="p-3">$${Number(token.volume_24h || 0).toLocaleString()}</td>
+        <td class="p-3">${Number(token.txns_24h || 0)}</td>
+        <td class="p-3">
+          ${token.rugcheck_good && !token.fake_volume && !token.bundled_supply 
+            ? '<span class="px-2 py-1 bg-green-200 text-green-800 rounded-xl">جيد ✅</span>' 
+            : '<span class="px-2 py-1 bg-red-200 text-red-800 rounded-xl">خطر ⚠️</span>'}
+        </td>
+        <td class="p-3">
+          <a href="https://t.me/bonkbot_bot?start=${token.address}" target="_blank" class="text-blue-600 underline">BONKbot</a>
+        </td>
+      `;
+
+      setTimeout(() => {
+        if (!charts[token.address]) charts[token.address] = createChart(chartId, chartMode);
+        updateChart(token.address, token.price);
+      }, 30);
+
+      return tr;
+    }
+
+    function updateChart(address, price) {
+      const chart = charts[address];
+      if (!chart) return;
+      if (chart.config.type === "candlestick") {
+        let dataset = chart.data.datasets[0].data;
+        let last = dataset[dataset.length - 1];
+        if (!last || dataset.length % 5 === 0) {
+          dataset.push({ o: price, h: price, l: price, c: price });
+        } else {
+          last.h = Math.max(last.h, price);
+          last.l = Math.min(last.l, price);
+          last.c = price;
+        }
+        if (dataset.length > 20) dataset.shift();
+      } else {
+        const data = chart.data.datasets[0].data;
+        data.push(price);
+        if (data.length > 20) data.shift();
+        chart.data.labels = Array(data.length).fill("");
+      }
+      chart.update();
+    }
+
+    async function loadTokens() {
+      try {
+        const res = await fetch(API_URL);
+        if (!res.ok) throw new Error("API not available");
+        const tokens = await res.json();
+        demoMode = false;
+        hint.classList.add("hidden");
+        table.innerHTML = "";
+        tokens.forEach(t => table.appendChild(renderRow(t)));
+        startWS(); // WebSocket فقط إذا الـ backend موجود
+      } catch (err) {
+        // وضع تجريبي بدون Backend
+        demoMode = true;
+        hint.classList.remove("hidden");
+        const demoTokens = makeDemoTokens();
+        table.innerHTML = "";
+        demoTokens.forEach(t => table.appendChild(renderRow(t)));
+        // تحديثات عشوائية كل 3 ثواني
+        setInterval(() => {
+          demoTokens.forEach(t => {
+            const drift = (Math.random() - 0.5) * (t.price * 0.01);
+            t.price = Math.max(t.price + drift, 0.0000001);
+            const row = [...table.children].find(tr => tr.dataset.address === t.address.toLowerCase());
+            if (row) row.replaceWith(renderRow(t));
+            updateChart(t.address, t.price);
+          });
+        }, 3000);
+      }
+    }
+
+    function startWS() {
+      try {
+        const ws = new WebSocket(WS_URL);
+        ws.onmessage = (event) => {
+          const token = JSON.parse(event.data);
+          const existingRow = [...table.children].find(tr => tr.dataset.address === token.address.toLowerCase());
+          if (existingRow) {
+            existingRow.replaceWith(renderRow(token));
+          } else {
+            table.prepend(renderRow(token));
+          }
+          updateChart(token.address, token.price);
+        };
+        ws.onerror = () => console.warn("WS error");
+      } catch (e) { console.warn("WS unavailable"); }
+    }
+
+    // فلترة بالبحث
+    searchInput.addEventListener("input", () => {
+      const q = searchInput.value.toLowerCase();
+      [...table.children].forEach(row => {
+        const matches = row.dataset.symbol.includes(q) || row.dataset.address.includes(q);
+        row.style.display = matches ? "" : "none";
+      });
+    });
+
+    // تصدير CSV
+    exportBtn.addEventListener("click", () => {
+      const rows = [...document.querySelectorAll("#tokens-table tr")];
+      let csv = "رمز,عقد,سعر,ربح/خسارة %,سيولة,حجم24س,صفقات24س,مخاطر\n";
+      rows.forEach(row => {
+        const tds = row.querySelectorAll("td");
+        const cols = [
+          tds[0].innerText, tds[1].innerText, tds[2].innerText,
+          tds[4].innerText, tds[5].innerText, tds[6].innerText,
+          tds[7].innerText, tds[8].innerText.replace(/[\n\r]+/g," ").trim()
+        ].map(x => x.replace(/,/g, ""));
+        csv += cols.join(",") + "\\n";
+      });
+      const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = "tokens.csv"; document.body.appendChild(a); a.click(); a.remove();
+    });
+
+    // بيانات تجريبية
+    function makeDemoTokens() {
+      const addresses = [
+        "So1aNa1111111111111111111111111111111111111",
+        "BoNk111111111111111111111111111111111111111",
+        "PePe111111111111111111111111111111111111111",
+        "MeMe111111111111111111111111111111111111111"
+      ];
+      return addresses.map((addr, i) => ({
+        symbol: ["SOLX","BONKX","PEPEX","MEMEX"][i],
+        address: addr,
+        price: 0.0001 * (1 + i * 0.1),
+        liquidity_usd: 50000 + i * 15000,
+        volume_24h: 120000 + i * 30000,
+        txns_24h: 450 + i * 120,
+        rugcheck_good: true,
+        fake_volume: false,
+        bundled_supply: false
+      }));
+    }
+
+    loadTokens();
+  </script>
+</body>
+</html>
